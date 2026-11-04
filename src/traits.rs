@@ -18,6 +18,24 @@ pub trait CacheStore: Send + Sync {
     /// 设置键值对并附带过期时间（秒，None 为永不过期）
     async fn set(&self, key: &str, value: &str, ttl_secs: Option<u64>) -> CacheResult<()>;
 
+    /// Return a namespace snapshot, or None if this backend cannot fence writes.
+    async fn revision(&self, _key: &str) -> CacheResult<Option<crate::CacheRevision>> {
+        Ok(None)
+    }
+
+    /// Atomic compare-and-set; unsupported backends never silently write unfenced.
+    async fn set_if_revision(
+        &self,
+        _key: &str,
+        _value: &str,
+        _ttl_secs: Option<u64>,
+        _revision: &crate::CacheRevision,
+    ) -> CacheResult<bool> {
+        Err(crate::CacheError::backend(
+            "revision fencing is not supported",
+        ))
+    }
+
     /// 删除指定缓存键
     async fn del(&self, key: &str) -> CacheResult<()>;
 
@@ -27,7 +45,9 @@ pub trait CacheStore: Send + Sync {
     /// 删除指定前缀的所有缓存键（用于列表/分页缓存的批量淘汰），返回实际删除的数量
     async fn del_prefix(&self, prefix: &str) -> CacheResult<usize> {
         let _ = prefix;
-        Ok(0)
+        Err(crate::CacheError::backend(
+            "prefix eviction is not supported",
+        ))
     }
 }
 

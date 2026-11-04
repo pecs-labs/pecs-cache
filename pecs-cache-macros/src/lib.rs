@@ -662,23 +662,9 @@ pub fn cacheable(args: TokenStream, item: TokenStream) -> TokenStream {
             syn::parse_quote!({
                 let __id_opt = ::pecs_cache::ToCacheIdOpt::to_cache_id_opt(&(#id_expr));
                 if let Some(__id) = __id_opt {
-                    match #cache.lookup_with_ctx::<#target>(&__id, #ctx).await {
-                        ::pecs_cache::CacheLookup::Hit(__cached) => return Ok(Some(__cached)),
-                        ::pecs_cache::CacheLookup::NullHit => return Ok(None),
-                        ::pecs_cache::CacheLookup::Miss => {}
-                    }
-
-                    let __res = async move {
+                    return #cache.get_or_load_with_ctx::<#target, _, _, _>(&__id, #ctx, || async move {
                         #(#orig_stmts)*
-                    }.await;
-
-                    if let Ok(Some(ref __val)) = __res {
-                        let _ = #cache.set_with_ctx::<#target>(&__id, __val, #ctx).await;
-                    } else if let Ok(None) = __res {
-                        let _ = #cache.set_null_with_ctx::<#target>(&__id, #ctx).await;
-                    }
-
-                    return __res;
+                    }).await;
                 }
 
                 async move {
@@ -689,19 +675,9 @@ pub fn cacheable(args: TokenStream, item: TokenStream) -> TokenStream {
             syn::parse_quote!({
                 let __id_opt = ::pecs_cache::ToCacheIdOpt::to_cache_id_opt(&(#id_expr));
                 if let Some(__id) = __id_opt {
-                    if let Some(__cached) = #cache.get_with_ctx::<#target>(&__id, #ctx).await {
-                        return Ok(__cached);
-                    }
-
-                    let __res = async move {
+                    return #cache.get_or_load_value_with_ctx::<#target, _, _, _>(&__id, #ctx, || async move {
                         #(#orig_stmts)*
-                    }.await;
-
-                    if let Ok(ref __val) = __res {
-                        let _ = #cache.set_with_ctx::<#target>(&__id, __val, #ctx).await;
-                    }
-
-                    return __res;
+                    }).await;
                 }
 
                 async move {
@@ -739,23 +715,9 @@ pub fn cacheable(args: TokenStream, item: TokenStream) -> TokenStream {
             syn::parse_quote!({
                 let __id_opt = ::pecs_cache::ToCacheIdOpt::to_cache_id_opt(&(#id_expr));
                 if let Some(__id) = __id_opt {
-                    match #cache.lookup_with_ctx::<#target>(&__id, #ctx).await {
-                        ::pecs_cache::CacheLookup::Hit(__cached) => return Ok(Some(__cached)),
-                        ::pecs_cache::CacheLookup::NullHit => return Ok(None),
-                        ::pecs_cache::CacheLookup::Miss => {}
-                    }
-
-                    let __res = async move {
+                    return #cache.get_or_load_with_ctx::<#target, _, _, _>(&__id, #ctx, || async move {
                         #(#orig_stmts)*
-                    }.await;
-
-                    if let Ok(Some(ref __val)) = __res {
-                        let _ = #cache.set_with_ctx::<#target>(&__id, __val, #ctx).await;
-                    } else if let Ok(None) = __res {
-                        let _ = #cache.set_null_with_ctx::<#target>(&__id, #ctx).await;
-                    }
-
-                    return __res;
+                    }).await;
                 }
 
                 async move {
@@ -766,19 +728,9 @@ pub fn cacheable(args: TokenStream, item: TokenStream) -> TokenStream {
             syn::parse_quote!({
                 let __id_opt = ::pecs_cache::ToCacheIdOpt::to_cache_id_opt(&(#id_expr));
                 if let Some(__id) = __id_opt {
-                    if let Some(__cached) = #cache.get_with_ctx::<#target>(&__id, #ctx).await {
-                        return Ok(__cached);
-                    }
-
-                    let __res = async move {
+                    return #cache.get_or_load_value_with_ctx::<#target, _, _, _>(&__id, #ctx, || async move {
                         #(#orig_stmts)*
-                    }.await;
-
-                    if let Ok(ref __val) = __res {
-                        let _ = #cache.set_with_ctx::<#target>(&__id, __val, #ctx).await;
-                    }
-
-                    return __res;
+                    }).await;
                 }
 
                 async move {

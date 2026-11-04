@@ -18,6 +18,26 @@ pub struct Singleflight {
     coalesced_count: Arc<AtomicU64>,
 }
 
+// Every caller owns a registration. Cancellation drops it as well.
+struct Registration<'a> {
+    calls: &'a Mutex<HashMap<String, Arc<OnceCell<Option<String>>>>>,
+    key: &'a str,
+    cell: Arc<OnceCell<Option<String>>>,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut calls = self.calls.lock().unwrap();
+        if calls
+            .get(self.key)
+            .is_some_and(|cell| Arc::ptr_eq(cell, &self.cell))
+            && (self.cell.get().is_some() || Arc::strong_count(&self.cell) == 2)
+        {
+            calls.remove(self.key);
+        }
+    }
+}
+
 impl Singleflight {
     pub fn new() -> Self {
         Self::default()
@@ -53,17 +73,15 @@ impl Singleflight {
             self.coalesced_count.fetch_add(1, Ordering::Relaxed);
         }
 
-        let result = cell
+        let registration = Registration {
+            calls: &self.calls,
+            key,
+            cell,
+        };
+        registration
+            .cell
             .get_or_init(|| async move { work().await })
             .await
-            .clone();
-
-        // Leader 负责在任务完成后清理全局活跃 Map
-        if is_leader {
-            let mut guard = self.calls.lock().unwrap();
-            guard.remove(key);
-        }
-
-        result
+            .clone()
     }
 }

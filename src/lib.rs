@@ -18,6 +18,8 @@ pub mod dynamic;
 pub mod error;
 pub mod manager;
 pub mod policy;
+pub mod revision;
+pub use revision::CacheRevision;
 pub mod singleflight;
 pub mod stats;
 pub mod traits;

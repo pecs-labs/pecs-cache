@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, Client};
 
+const REVISION_KEY: &str = "__pecs_cache_revision_v2__";
+
 /// 高性能 Redis 异步缓存存储后端
 #[derive(Clone)]
 pub struct RedisStore {
@@ -36,6 +38,44 @@ impl RedisStore {
         Ok(Self { manager })
     }
 
+    /// Delete through the same revision protocol while preserving DEL's count.
+    pub async fn delete(&self, key: &str) -> CacheResult<usize> {
+        let mut conn = self.manager.clone();
+        Ok(redis::Script::new(
+            "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]); return redis.call('DEL', KEYS[2])",
+        )
+        .key(REVISION_KEY)
+        .key(key)
+        .arg(crate::revision::revision_scope(key))
+        .arg(uuid::Uuid::new_v4().to_string())
+        .invoke_async(&mut conn)
+        .await?)
+    }
+
+    /// Batch invalidation and deletion in one Redis transaction/round trip.
+    pub async fn delete_many(&self, keys: &[&str]) -> CacheResult<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.manager.clone();
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        let scopes: std::collections::HashSet<_> = keys
+            .iter()
+            .map(|key| crate::revision::revision_scope(key))
+            .collect();
+        for scope in scopes {
+            pipe.cmd("HSET")
+                .arg(REVISION_KEY)
+                .arg(scope)
+                .arg(uuid::Uuid::new_v4().to_string())
+                .ignore();
+        }
+        pipe.cmd("DEL").arg(keys);
+        let (deleted,): (usize,) = pipe.query_async(&mut conn).await?;
+        Ok(deleted)
+    }
+
     /// 获取底层的 `ConnectionManager` 引用副本，供外部微服务复用执行其他原生 Redis 命令
     pub fn connection_manager(&self) -> ConnectionManager {
         self.manager.clone()
@@ -44,6 +84,63 @@ impl RedisStore {
 
 #[async_trait]
 impl CacheStore for RedisStore {
+    async fn revision(&self, key: &str) -> CacheResult<Option<crate::CacheRevision>> {
+        let mut conn = self.manager.clone();
+        let scope = crate::revision::revision_scope(key);
+        let token: String = redis::Script::new(
+            r#"
+            local global = redis.call('HGET', KEYS[1], '*')
+            if not global then
+                global = ARGV[2]
+                redis.call('HSET', KEYS[1], '*', global)
+            end
+            return global .. ':' .. (redis.call('HGET', KEYS[1], ARGV[1]) or '0')
+        "#,
+        )
+        .key(REVISION_KEY)
+        .arg(&scope)
+        .arg(uuid::Uuid::new_v4().to_string())
+        .invoke_async(&mut conn)
+        .await?;
+        Ok(Some(crate::CacheRevision { scope, token }))
+    }
+
+    async fn set_if_revision(
+        &self,
+        key: &str,
+        value: &str,
+        ttl_secs: Option<u64>,
+        revision: &crate::CacheRevision,
+    ) -> CacheResult<bool> {
+        if revision.scope != crate::revision::revision_scope(key) {
+            return Ok(false);
+        }
+        let mut conn = self.manager.clone();
+        let result: i64 = redis::Script::new(
+            r#"
+            local global = redis.call('HGET', KEYS[1], '*')
+            if not global then return 0 end
+            local current = global .. ':' .. (redis.call('HGET', KEYS[1], ARGV[4]) or '0')
+            if current ~= ARGV[1] then return 0 end
+            if ARGV[3] == '' then
+                redis.call('SET', KEYS[2], ARGV[2])
+            else
+                redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+            end
+            return 1
+        "#,
+        )
+        .key(REVISION_KEY)
+        .key(key)
+        .arg(&revision.token)
+        .arg(value)
+        .arg(ttl_secs.map(|ttl| ttl.to_string()).unwrap_or_default())
+        .arg(&revision.scope)
+        .invoke_async(&mut conn)
+        .await?;
+        Ok(result == 1)
+    }
+
     async fn get(&self, key: &str) -> CacheResult<Option<String>> {
         let mut conn = self.manager.clone();
         Ok(conn.get(key).await?)
@@ -60,8 +157,7 @@ impl CacheStore for RedisStore {
     }
 
     async fn del(&self, key: &str) -> CacheResult<()> {
-        let mut conn = self.manager.clone();
-        let _: () = conn.del(key).await?;
+        self.delete(key).await?;
         Ok(())
     }
 
@@ -73,13 +169,28 @@ impl CacheStore for RedisStore {
     /// 生产安全的前缀扫描批量淘汰（使用 SCAN 替代阻塞性的 KEYS）
     async fn del_prefix(&self, prefix: &str) -> CacheResult<usize> {
         let mut conn = self.manager.clone();
-        let pattern = format!("{prefix}*");
+        // Invalidate in-flight loaders before beginning the non-atomic scan.
+        let field = crate::revision::invalidation_scope(prefix, true).unwrap_or_else(|| "*".into());
+        let _: usize = conn
+            .hset(REVISION_KEY, field, uuid::Uuid::new_v4().to_string())
+            .await?;
+        let escaped: String = prefix
+            .chars()
+            .flat_map(|c| {
+                if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                    vec!['\\', c]
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
+        let pattern = format!("{escaped}*");
         let mut cursor: u64 = 0;
         let mut total_deleted: usize = 0;
 
         loop {
             // SCAN cursor MATCH pattern COUNT 100
-            let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            let (next_cursor, mut keys): (u64, Vec<String>) = redis::cmd("SCAN")
                 .arg(cursor)
                 .arg("MATCH")
                 .arg(&pattern)
@@ -89,6 +200,8 @@ impl CacheStore for RedisStore {
                 .await
                 .map_err(|e| CacheError::backend(format!("Redis SCAN 失败: {e}")))?;
 
+            // The revision is internal metadata and must never be prefix-evicted.
+            keys.retain(|key| key != REVISION_KEY);
             if !keys.is_empty() {
                 let deleted: usize = conn
                     .del(&keys)

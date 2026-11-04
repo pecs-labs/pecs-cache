@@ -9,16 +9,16 @@
 
 ## 🌟 核心特性
 
-- 🛡️ **生产级三防保障 (Production-Hardened)**：
-  - **防击穿 (Single-flight)**：并发相同 Key 自动合并为一个回源任务，成千上万并发请求只穿透一次，保护数据库不被打崩；
-  - **防穿透 (Null Caching)**：针对不存在的记录自动设置短 TTL 占位缓存（`__PECS_CACHE_NULL__`），阻断爬虫与恶意扫描；
-  - **防雪崩 (TTL Jitter)**：支持 TTL 随机抖动打散（默认 ±5%），杜绝批量 Key 同刻集中失效；
+- 🛡️ **缓存保护机制**：
+  - **防击穿 (Single-flight)**：同一引擎内相同 Key 与版本的并发加载共享成功结果，降低回源压力；加载失败时等待者独立回源；
+  - **防穿透 (Null Caching)**：针对不存在的记录自动设置短 TTL 占位缓存（`__PECS_CACHE_NULL__`），减少对重复不存在 ID 的回源查询；
+  - **防雪崩 (TTL Jitter)**：支持 TTL 随机抖动打散（默认 ±5%），降低批量 Key 集中失效概率；
 - 🛡️ **声明式策略与作用域路由 (`CacheStrategy`)**：通过 `Shared`, `Subject`, `Tenant`, `Origin`, `Cascading`, `None` 严格划分数据安全边界，默认安全；
 - 🚀 **AOP 切面属性宏 (`#[cacheable]` / `#[cache_evict]`)**：透明实现 Cache-Aside 自动回填，不仅支持标准 `Result<T, E>`，更无缝原生支持数据库常见的 `Result<Option<T>, E>` 包装与空值缓存；
 - 🔌 **双存储驱动支持**：
-  - **`LocalMemoryStore`**：纯 Rust 16 分段锁并发安全内存实现，带最大容量保护与近似 LRU 淘汰，纳秒/微秒级响应，杜绝 OOM 泄漏；
+  - **`LocalMemoryStore`**：纯 Rust 16 分段锁并发安全内存实现，按条目数量限制容量，优先淘汰过期及最早到期条目；
   - **`RedisStore`**：基于 `redis-rs` 官方异步 `ConnectionManager`，支持外部服务共享已有连接，避免连接池翻倍；
-- 👥 **真实属主精准淘汰 (`owner` 机制)**：彻底解决管理员后台代客操作、异步任务处理时“缓存未按真实目标用户失效”的隐蔽脏读；
+- 👥 **真实属主精准淘汰 (`owner` 机制)**：支持管理员代客操作及异步任务按真实属主清理缓存；
 - 🔍 **确定性哈希查询指纹**：对分页与多条件复杂查询自动生成 64 位 FNV-1a 确定性指纹，配合 `ISOLATE_PAGE` 兼顾高命中率与行级隔离；
 - 📊 **可观测性统计 (`CacheStats`)**：开箱即用获取命中率、未命中率、空值命中率及 Single-flight 节省调用数。
 
@@ -276,3 +276,31 @@ self.cache.get_with_ctx::<OrderBo, _>(&id_str, &param.context).await
 ## 📄 开源许可证
 
 本项目基于 [MIT](LICENSE) 或 [Apache-2.0](LICENSE) 协议开源。
+
+
+## 一致性与安全边界
+
+- 同一 Scope 内，结果必须与调用者身份无关。`Shared` 详情始终归一为 `shared`；
+  分页依赖用户时必须启用 `isolate_page`。组件不会猜测 Query 的业务权限语义。
+- `Subject` 要求主体 ID 跨租户唯一；`Tenant` 要求同一租户内调用者共享结果；
+  `privileged` 要求特权调用者拥有相同视图。组合权限应使用可信服务端生成的
+  `explicit_scope`（例如序列化 `[tenant, subject, permission_version]`），并在变更时
+  使用 `evict_all_pages` 清理受影响的自定义分页域。Scope 不是鉴权机制；命中前仍需鉴权。
+- 内置内存和 Redis 后端通过版本快照与原子条件写入，阻止淘汰前启动的加载任务
+  在淘汰后重新写入旧详情、分页或空值。已经运行的请求仍可收到其读取的旧快照。
+  Singleflight 按版本分组，只在同一个 DynamicCache 实例及其 clone 内合并请求。
+- 版本按 `{prefix}{biz}` 维护，详情和分页共享业务版本；普通业务淘汰不会拆散
+  其他业务的请求合并。跨业务前缀清理保守更新全局版本，原始 KV 键共用 raw 版本域。Redis 每次缓存加载增加一次版本读取，条件写回使用 Lua；
+  目前仅支持普通单节点 Redis 连接，不提供 Redis Cluster 跨槽脚本支持。
+- Redis 保留元数据 Key `__pecs_cache_revision_v2__`，不得由外部写入、删除或单独过期；
+  所有写入方应在数据库事务提交后调用淘汰，并处理淘汰失败。直接执行原生 DEL、
+  直接写回缓存或绕过适配器的变更，不受版本校验保护。
+- `CacheStore::revision(key)` 返回 `Option<CacheRevision>`，明确表示后端是否支持版本保护。
+  不支持或读取版本失败时记录警告，保留请求合并但禁用写回。实现保护必须同时实现
+  `revision` 与 `set_if_revision`，并在删除入口更新版本。工作区五个服务及生成模板的
+  CacheManager、KvStore、LocalMemoryManager 已接入该协议，Redis 删除复用组件实现。
+  `del_prefix` 未实现时现在返回错误，不再静默报告成功。
+- 内存缓存仅在共享同一 Store 的实例间失效，不向其他进程发送广播。容量限制按条目数，
+  单个值大小不受限；淘汰算法不是 LRU，过期条目通过写入压力或 `purge_expired` 回收。
+- `query_fingerprint` 现在返回 `CacheResult<String>`；序列化失败的分页查询直接回源。
+  `build_page_prefix` 现在包含 Scope 后面的终止冒号，分页 Key 格式保持不变。

@@ -16,14 +16,41 @@ pub const NULL_CACHE_SENTINEL: &str = "__PECS_CACHE_NULL__";
 
 /// 计算稳定查询指纹（FNV-1a 64-bit 确定性哈希，跨节点与跨重启稳定）
 #[inline]
-pub fn query_fingerprint<Q: Serialize>(query: &Q) -> String {
-    let json_bytes = serde_json::to_vec(query).unwrap_or_default();
+pub fn query_fingerprint<Q: Serialize>(query: &Q) -> CacheResult<String> {
+    let json_bytes = serde_json::to_vec(query)?;
     let mut hash = 0xcbf29ce484222325u64;
     for &b in &json_bytes {
         hash ^= b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("{:016x}", hash)
+    Ok(format!("{:016x}", hash))
+}
+
+/// A per-load snapshot: all writes are conditional on the backend revision.
+struct FencedStore {
+    store: Arc<dyn CacheStore>,
+    revision: Option<crate::CacheRevision>,
+}
+
+#[async_trait::async_trait]
+impl CacheStore for FencedStore {
+    async fn get(&self, key: &str) -> CacheResult<Option<String>> {
+        self.store.get(key).await
+    }
+    async fn set(&self, key: &str, value: &str, ttl: Option<u64>) -> CacheResult<()> {
+        if let Some(revision) = &self.revision {
+            self.store
+                .set_if_revision(key, value, ttl, revision)
+                .await?;
+        }
+        Ok(())
+    }
+    async fn del(&self, key: &str) -> CacheResult<()> {
+        self.store.del(key).await
+    }
+    async fn exists(&self, key: &str) -> CacheResult<bool> {
+        self.store.exists(key).await
+    }
 }
 
 /// 动态插拔式缓存编排器 (DynamicCache)
@@ -57,6 +84,37 @@ pub enum CacheLookup<T> {
 }
 
 impl DynamicCache {
+    /// Unsupported/unavailable revision metadata still permits request coalescing,
+    /// but never writes results back without a valid snapshot.
+    async fn load_context(&self, key: &str, mode: &str) -> (String, Arc<dyn CacheStore>) {
+        let revision = match self.store.revision(key).await {
+            Ok(Some(revision)) => Some(revision),
+            Ok(None) => {
+                tracing::warn!(
+                    key,
+                    "cache backend does not support revision fencing; writeback disabled"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::warn!(key, %error, "cache revision unavailable; coalescing without writeback");
+                None
+            }
+        };
+        let token = revision
+            .as_ref()
+            .map(|r| r.token.as_str())
+            .unwrap_or("unavailable");
+        let flight_key = format!("{token}:{mode}:{key}");
+        (
+            flight_key,
+            Arc::new(FencedStore {
+                store: self.store.clone(),
+                revision,
+            }),
+        )
+    }
+
     /// 构造新的 DynamicCache 实例（支持 CacheConfig, &CacheConfig, Arc<CacheConfig> 等任意可转换类型）
     pub fn new(store: Arc<dyn CacheStore>, config: impl Into<CacheConfig>) -> Self {
         Self {
@@ -141,9 +199,9 @@ impl DynamicCache {
         format!("{}{}:detail:id:{}:", self.config.prefix, biz, id)
     }
 
-    /// 构建标准分页缓存前缀：`{prefix}{biz}:page:{scope}`
+    /// 构建标准分页缓存前缀：`{prefix}{biz}:page:{scope}:`
     pub fn build_page_prefix(&self, biz: &str, scope: &str) -> String {
-        format!("{}{}:page:{}", self.config.prefix, biz, scope)
+        format!("{}{}:page:{}:", self.config.prefix, biz, scope)
     }
 
     /// 构建该业务下所有分页缓存的通用前缀：`{prefix}{biz}:page:`
@@ -154,7 +212,7 @@ impl DynamicCache {
 
     /// 构建标准分页缓存 Key：`{prefix}{biz}:page:{scope}:q:{query_fingerprint}`
     pub fn build_page_key(&self, biz: &str, scope: &str, fingerprint: &str) -> String {
-        format!("{}:q:{}", self.build_page_prefix(biz, scope), fingerprint)
+        format!("{}q:{}", self.build_page_prefix(biz, scope), fingerprint)
     }
 
     /// 解析当前实体绑定的最终有效策略（配置文件配置优先于代码静态默认值）
@@ -347,6 +405,10 @@ impl DynamicCache {
         id: &str,
         ctx: &impl CacheContext,
     ) -> CacheResult<()> {
+        let (enabled, strategy, _) = self.resolve_policy::<T>();
+        if !enabled || strategy == CacheStrategy::None {
+            return Ok(());
+        }
         let (null_enabled, null_ttl) = self.config.resolve_null_cache::<T>();
         if !null_enabled {
             return Ok(());
@@ -375,6 +437,38 @@ impl DynamicCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Option<T>, E>>,
     {
+        self.load_with_ctx(id, ctx, loader, true).await
+    }
+
+    /// Required-value variant used by cacheable; negative entries are ignored.
+    pub async fn get_or_load_value_with_ctx<T, F, Fut, E>(
+        &self,
+        id: impl AsRef<str>,
+        ctx: &impl CacheContext,
+        loader: F,
+    ) -> Result<T, E>
+    where
+        T: CachePolicy + Serialize + DeserializeOwned + Send + Sync,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        self.load_with_ctx(id, ctx, || async { loader().await.map(Some) }, false)
+            .await
+            .map(|value| value.expect("required-value loader always returns Some"))
+    }
+
+    async fn load_with_ctx<T, F, Fut, E>(
+        &self,
+        id: impl AsRef<str>,
+        ctx: &impl CacheContext,
+        loader: F,
+        allow_null: bool,
+    ) -> Result<Option<T>, E>
+    where
+        T: CachePolicy + Serialize + DeserializeOwned + Send + Sync,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<T>, E>>,
+    {
         let id_str = id.as_ref();
         let (enabled, strategy, ttl) = self.resolve_policy::<T>();
         if !enabled || strategy == CacheStrategy::None {
@@ -388,9 +482,13 @@ impl DynamicCache {
 
         let key = self.build_key(T::BIZ, &scope, id_str);
 
+        let (flight_key, store) = self
+            .load_context(&key, if allow_null { "optional" } else { "required" })
+            .await;
+
         // 1. 快速路径：先查缓存
-        if let Ok(Some(raw)) = self.store.get(&key).await {
-            if raw == NULL_CACHE_SENTINEL {
+        if let Ok(Some(raw)) = store.get(&key).await {
+            if allow_null && raw == NULL_CACHE_SENTINEL {
                 self.stats.record_null_hit();
                 tracing::debug!(biz = %T::BIZ, key = %key, "⚡ [Cache HIT: NULL_SENTINEL] 防穿透命中");
                 return Ok(None);
@@ -407,9 +505,10 @@ impl DynamicCache {
 
         let use_singleflight = self.config.resolve_singleflight::<T>();
         let (null_enabled, null_ttl) = self.config.resolve_null_cache::<T>();
+        let null_enabled = null_enabled && allow_null;
 
         if use_singleflight {
-            let store = self.store.clone();
+            let flight_store = store.clone();
             let key_clone = key.clone();
             let loader_cell = Arc::new(tokio::sync::Mutex::new(Some(loader)));
             let loader_cell_clone = loader_cell.clone();
@@ -418,9 +517,11 @@ impl DynamicCache {
 
             let sf_res = self
                 .singleflight
-                .execute(&key, || async move {
-                    if let Ok(Some(raw)) = store.get(&key_clone).await {
-                        return Some(raw);
+                .execute(&flight_key, || async move {
+                    if let Ok(Some(raw)) = flight_store.get(&key_clone).await {
+                        if raw != NULL_CACHE_SENTINEL || allow_null {
+                            return Some(raw);
+                        }
                     }
 
                     let loader_opt = loader_cell_clone.lock().await.take();
@@ -430,7 +531,8 @@ impl DynamicCache {
                             Ok(Some(val)) => {
                                 if let Ok(serialized) = serde_json::to_string(val) {
                                     let ttl_opt = if ttl > 0 { Some(ttl) } else { None };
-                                    let _ = store.set(&key_clone, &serialized, ttl_opt).await;
+                                    let _ =
+                                        flight_store.set(&key_clone, &serialized, ttl_opt).await;
                                     Some(serialized)
                                 } else {
                                     None
@@ -438,7 +540,7 @@ impl DynamicCache {
                             }
                             Ok(None) => {
                                 if null_enabled {
-                                    let _ = store
+                                    let _ = flight_store
                                         .set(&key_clone, NULL_CACHE_SENTINEL, Some(null_ttl))
                                         .await;
                                     Some(NULL_CACHE_SENTINEL.to_string())
@@ -463,7 +565,7 @@ impl DynamicCache {
 
             // 若当前协程是 Follower，消费 Leader 广播的成功数据
             if let Some(raw) = sf_res {
-                if raw == NULL_CACHE_SENTINEL {
+                if allow_null && raw == NULL_CACHE_SENTINEL {
                     self.stats.record_null_hit();
                     return Ok(None);
                 }
@@ -480,24 +582,18 @@ impl DynamicCache {
             let loaded = l().await?;
             if let Some(ref val) = loaded {
                 let ttl_opt = if ttl > 0 { Some(ttl) } else { None };
-                let _ = self.store.set_json(&key, val, ttl_opt).await;
+                let _ = store.set_json(&key, val, ttl_opt).await;
             } else if null_enabled {
-                let _ = self
-                    .store
-                    .set(&key, NULL_CACHE_SENTINEL, Some(null_ttl))
-                    .await;
+                let _ = store.set(&key, NULL_CACHE_SENTINEL, Some(null_ttl)).await;
             }
             Ok(loaded)
         } else {
             let loaded = loader().await?;
             if let Some(ref val) = loaded {
                 let ttl_opt = if ttl > 0 { Some(ttl) } else { None };
-                let _ = self.store.set_json(&key, val, ttl_opt).await;
+                let _ = store.set_json(&key, val, ttl_opt).await;
             } else if null_enabled {
-                let _ = self
-                    .store
-                    .set(&key, NULL_CACHE_SENTINEL, Some(null_ttl))
-                    .await;
+                let _ = store.set(&key, NULL_CACHE_SENTINEL, Some(null_ttl)).await;
             }
             Ok(loaded)
         }
@@ -546,10 +642,14 @@ impl DynamicCache {
             return loader().await;
         }
 
-        let fingerprint = query_fingerprint(query);
+        let Ok(fingerprint) = query_fingerprint(query) else {
+            return loader().await;
+        };
         let key = self.build_page_key(T::BIZ, &scope, &fingerprint);
 
-        if let Ok(Some(cached_page)) = self.store.get_json::<P>(&key).await {
+        let (flight_key, store) = self.load_context(&key, "page").await;
+
+        if let Ok(Some(cached_page)) = store.get_json::<P>(&key).await {
             self.stats.record_hit();
             tracing::debug!(biz = %T::BIZ, key = %key, "⚡ [Cache HIT] 命中分页缓存");
             return Ok(cached_page);
@@ -561,7 +661,7 @@ impl DynamicCache {
         let use_singleflight = self.config.resolve_singleflight::<T>();
 
         if use_singleflight {
-            let store = self.store.clone();
+            let flight_store = store.clone();
             let key_clone = key.clone();
             let loader_cell = Arc::new(tokio::sync::Mutex::new(Some(loader)));
             let loader_cell_clone = loader_cell.clone();
@@ -570,8 +670,8 @@ impl DynamicCache {
 
             let sf_res = self
                 .singleflight
-                .execute(&key, || async move {
-                    if let Ok(Some(raw)) = store.get(&key_clone).await {
+                .execute(&flight_key, || async move {
+                    if let Ok(Some(raw)) = flight_store.get(&key_clone).await {
                         return Some(raw);
                     }
                     if let Some(l) = loader_cell_clone.lock().await.take() {
@@ -580,7 +680,8 @@ impl DynamicCache {
                             Ok(page_data) => {
                                 if let Ok(serialized) = serde_json::to_string(page_data) {
                                     let ttl_opt = if ttl > 0 { Some(ttl) } else { None };
-                                    let _ = store.set(&key_clone, &serialized, ttl_opt).await;
+                                    let _ =
+                                        flight_store.set(&key_clone, &serialized, ttl_opt).await;
                                     Some(serialized)
                                 } else {
                                     None
@@ -613,12 +714,12 @@ impl DynamicCache {
                 .expect("loader must be present");
             let page_data = l().await?;
             let ttl_opt = if ttl > 0 { Some(ttl) } else { None };
-            let _ = self.store.set_json(&key, &page_data, ttl_opt).await;
+            let _ = store.set_json(&key, &page_data, ttl_opt).await;
             Ok(page_data)
         } else {
             let page_data = loader().await?;
             let ttl_opt = if ttl > 0 { Some(ttl) } else { None };
-            let _ = self.store.set_json(&key, &page_data, ttl_opt).await;
+            let _ = store.set_json(&key, &page_data, ttl_opt).await;
             Ok(page_data)
         }
     }
@@ -727,7 +828,7 @@ impl DynamicCache {
             {
                 let target_subject_scope = format!("sub:{target_sub}");
                 let page_prefix = self.build_page_prefix(T::BIZ, &target_subject_scope);
-                let _ = self.store.del_prefix(&page_prefix).await;
+                self.store.del_prefix(&page_prefix).await?;
             }
         }
         Ok(())
@@ -769,6 +870,9 @@ impl DynamicCache {
                     let count = self.store.del_prefix(&all_page_prefix).await?;
                     self.stats.record_eviction(count as u64);
                 }
+                let privileged = self.build_page_prefix(T::BIZ, "privileged");
+                let count = self.store.del_prefix(&privileged).await?;
+                self.stats.record_eviction(count as u64);
             }
             CacheStrategy::Subject => {
                 let opts = ctx.to_cache_opts();
@@ -792,7 +896,7 @@ impl DynamicCache {
 
                 // 级联清理管理端特权视图的分页
                 let privileged_prefix = self.build_page_prefix(T::BIZ, "privileged");
-                let c2 = self.store.del_prefix(&privileged_prefix).await.unwrap_or(0);
+                let c2 = self.store.del_prefix(&privileged_prefix).await?;
                 self.stats.record_eviction(c2 as u64);
             }
             CacheStrategy::None => {}
@@ -848,6 +952,9 @@ impl DynamicCache {
 
         let page_prefix = self.build_page_prefix(T::BIZ, &scope);
         let count = self.store.del_prefix(&page_prefix).await?;
+        self.stats.record_eviction(count as u64);
+        let privileged = self.build_page_prefix(T::BIZ, "privileged");
+        let count = self.store.del_prefix(&privileged).await?;
         self.stats.record_eviction(count as u64);
         Ok(())
     }

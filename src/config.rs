@@ -29,7 +29,7 @@ fn default_jitter_ratio() -> f64 {
 }
 
 /// 业务维度细粒度动态覆盖配置
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CacheEntryConfig {
     /// 是否开启当前业务的缓存（为 false 时瞬间降级为纯查库）
     #[serde(default = "default_true")]
@@ -58,6 +58,20 @@ pub struct CacheEntryConfig {
     /// 该业务的分页是否默认按主体隔离（防止带用户过滤时污染共享缓存）
     #[serde(default)]
     pub isolate_page: Option<bool>,
+}
+
+impl Default for CacheEntryConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            strategy: None,
+            ttl: None,
+            cache_null: None,
+            null_ttl: None,
+            singleflight: None,
+            isolate_page: None,
+        }
+    }
 }
 
 /// 统一缓存全局配置

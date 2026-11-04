@@ -71,6 +71,7 @@ fn shard_idx(key: &str, shard_count: usize) -> usize {
 pub struct LocalMemoryStore {
     shards: Arc<Vec<RwLock<HashMap<String, MemoryEntry>>>>,
     max_capacity_per_shard: usize,
+    revision: Arc<RwLock<crate::revision::RevisionClock>>,
     stats: CacheStats,
 }
 
@@ -99,6 +100,7 @@ impl LocalMemoryStore {
         Self {
             shards: Arc::new(shards),
             max_capacity_per_shard: max_per_shard,
+            revision: Arc::new(RwLock::new(crate::revision::RevisionClock::default())),
             stats: CacheStats::new(),
         }
     }
@@ -182,6 +184,8 @@ impl LocalMemoryStore {
 
     /// 删除指定键
     pub async fn del(&self, key: &str) -> CacheResult<bool> {
+        let mut revision = self.revision.write().await;
+        revision.invalidate(key, false);
         let shard = self.get_shard(key);
         let mut map = shard.write().await;
         let removed = map.remove(key).is_some();
@@ -213,6 +217,8 @@ impl LocalMemoryStore {
 
     /// 删除指定前缀的所有键
     pub async fn del_prefix(&self, prefix: &str) -> CacheResult<usize> {
+        let mut revision = self.revision.write().await;
+        revision.invalidate(prefix, true);
         let mut total_deleted = 0;
         for shard in self.shards.iter() {
             let mut map = shard.write().await;
@@ -248,8 +254,19 @@ impl LocalMemoryStore {
             0
         };
 
-        let new_val = current_val + delta;
-        let expires_at = map.get(key).and_then(|e| e.expires_at);
+        let new_val = current_val
+            .checked_add(delta)
+            .ok_or_else(|| crate::CacheError::backend("counter overflow"))?;
+        if !map.contains_key(key) && map.len() >= self.max_capacity_per_shard {
+            if let Some(candidate) = map.keys().next().cloned() {
+                map.remove(&candidate);
+                self.stats.record_eviction(1);
+            }
+        }
+        let expires_at = map
+            .get(key)
+            .filter(|e| !e.is_expired())
+            .and_then(|e| e.expires_at);
         map.insert(
             key.to_string(),
             MemoryEntry {
@@ -262,6 +279,8 @@ impl LocalMemoryStore {
 
     /// 清空所有数据
     pub async fn clear(&self) {
+        let mut revision = self.revision.write().await;
+        revision.invalidate("", true);
         let mut total_cleared = 0;
         for shard in self.shards.iter() {
             let mut map = shard.write().await;
@@ -317,6 +336,25 @@ impl LocalMemoryStore {
 
 #[async_trait]
 impl CacheStore for LocalMemoryStore {
+    async fn revision(&self, key: &str) -> CacheResult<Option<crate::CacheRevision>> {
+        Ok(Some(self.revision.read().await.snapshot(key)))
+    }
+
+    async fn set_if_revision(
+        &self,
+        key: &str,
+        value: &str,
+        ttl_secs: Option<u64>,
+        expected: &crate::CacheRevision,
+    ) -> CacheResult<bool> {
+        let revision = self.revision.read().await;
+        if &revision.snapshot(key) != expected {
+            return Ok(false);
+        }
+        self.set(key, value, ttl_secs).await?;
+        Ok(true)
+    }
+
     async fn get(&self, key: &str) -> CacheResult<Option<String>> {
         self.get(key).await
     }
