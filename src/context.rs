@@ -21,7 +21,7 @@ pub struct CacheOpts {
     pub origin: Option<String>,
     /// 是否具备特权模式 (Privileged / Supervisor / Admin)，特权模式下拥有全局跨隔离域数据视图
     pub is_privileged: bool,
-    /// 显式自定义作用域 (Explicit Scope)，若设置将直接覆盖默认策略推导
+    /// 显式自定义作用域 (Explicit Scope)，覆盖默认推导；Shared 详情始终为 shared，分页仍可覆盖
     pub explicit_scope: Option<String>,
     /// 操作目标数据所属的真实主体 ID（用于管理员/特权模式代客操作时，精准指定需失效的主体私有域）
     pub target_subject: Option<String>,

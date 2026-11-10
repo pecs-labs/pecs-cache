@@ -225,17 +225,17 @@ impl DynamicCache {
         let (_, strategy, _) = self.resolve_policy::<T>();
         let opts = ctx.to_cache_opts();
 
-        // 1. 显式自定义 Scope 优先级最高
+        // Shared 实体的数据在所有身份间完全一致，必须先归一化，不能被特权身份或
+        // 显式 scope 拆分成不同详情副本。
+        if strategy == CacheStrategy::Shared {
+            return "shared".to_string();
+        }
+
+        // 其他策略允许调用方显式指定 Scope。
         if let Some(ref explicit) = opts.explicit_scope {
             if !explicit.trim().is_empty() {
                 return explicit.clone();
             }
-        }
-
-        // 2. 针对公开共享数据（Shared 策略），全网公开可见且数据完全一致，直接归一为 "shared"，
-        // 杜绝同一条公开数据在管理员和普通用户之间产生分裂副本与脏读
-        if strategy == CacheStrategy::Shared {
-            return "shared".to_string();
         }
 
         // 3. 特权操作（管理员、特权模式、系统提权）拥有跨隔离域全局视图

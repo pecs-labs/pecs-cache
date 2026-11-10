@@ -46,6 +46,15 @@ async fn test_dynamic_scope_resolution() {
     // 4. 访问 Shared 策略实体 -> 全局 shared
     assert_eq!(cache.resolve_scope::<Article>(&user_ctx), "shared");
     assert_eq!(cache.resolve_scope::<Article>(&anon_ctx), "shared");
+    let explicitly_scoped_admin = pecs_cache::CacheOpts {
+        is_privileged: true,
+        explicit_scope: Some("custom:admin-view".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        cache.resolve_scope::<Article>(&explicitly_scoped_admin),
+        "shared"
+    );
 
     // 5. 多租户隔离测试 -> tenant:{id}
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

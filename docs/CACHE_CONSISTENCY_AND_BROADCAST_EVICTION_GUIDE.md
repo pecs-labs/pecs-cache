@@ -113,7 +113,7 @@ flowchart TD
 
 针对标记为 `CacheStrategy::Shared` 的实体：
 - **事实**：数据是全网公开共享的（如博客文章、公开战报、系统公告、公共配置）。对于普通用户、未登录访客、还是系统管理员，数据内容完全一致。
-- **规范**：在 `resolve_scope` 中，针对 `CacheStrategy::Shared`，除显式覆盖外，**一律直接归一化为 `"shared"`**。
+- **规范**：在 `resolve_scope` 中，针对 `CacheStrategy::Shared`，包括提供显式 scope 的情况，**一律直接归一化为 `"shared"`**。
 - **严禁**：严禁仅因为管理员携带了 `is_privileged: true` 就将 Shared 实体分裂出独立的 `"privileged"` 详情副本。分裂只会白白消耗内存并产生脏读隐患！
 
 ---
