@@ -86,3 +86,47 @@ async fn test_memory_incr_by() {
     assert_eq!(store.incr_by("counter", 5).await.unwrap(), 6);
     assert_eq!(store.incr_by("counter", -2).await.unwrap(), 4);
 }
+
+#[tokio::test]
+async fn test_kv_store_and_rich_data_structures() {
+    let kv = pecs_cache::KvStore::new_memory();
+    assert!(kv.is_memory());
+
+    // String & Batch
+    assert!(kv.set_nx("nx_key", "v1", Some(60)).await.unwrap());
+    assert!(!kv.set_nx("nx_key", "v2", None).await.unwrap());
+    assert_eq!(kv.getset("nx_key", "v3").await.unwrap().as_deref(), Some("v1"));
+    kv.mset(&[("mk1", "mv1"), ("mk2", "mv2")]).await.unwrap();
+    assert_eq!(
+        kv.mget(&["mk1", "mk2", "missing"]).await.unwrap(),
+        vec![Some("mv1".into()), Some("mv2".into()), None]
+    );
+    assert_eq!(kv.del_many(&["mk1", "mk2", "missing"]).await.unwrap(), 2);
+
+    // Hash
+    assert!(kv.hset("h:1", "f1", "val1").await.unwrap());
+    assert!(!kv.hset("h:1", "f1", "val2").await.unwrap());
+    assert_eq!(kv.hget("h:1", "f1").await.unwrap().as_deref(), Some("val2"));
+    assert!(kv.hexists("h:1", "f1").await.unwrap());
+    assert_eq!(kv.hlen("h:1").await.unwrap(), 1);
+    assert!(kv.hdel("h:1", "f1").await.unwrap());
+
+    // List
+    assert_eq!(kv.rpush("l:1", "a").await.unwrap(), 1);
+    assert_eq!(kv.rpush("l:1", "b").await.unwrap(), 2);
+    assert_eq!(kv.lpush("l:1", "z").await.unwrap(), 3);
+    assert_eq!(kv.lrange("l:1", 0, -1).await.unwrap(), vec!["z", "a", "b"]);
+    assert_eq!(kv.lpop("l:1").await.unwrap().as_deref(), Some("z"));
+    assert_eq!(kv.rpop("l:1").await.unwrap().as_deref(), Some("b"));
+
+    // Set
+    assert!(kv.sadd("s:1", "m1").await.unwrap());
+    assert!(!kv.sadd("s:1", "m1").await.unwrap());
+    assert!(kv.sismember("s:1", "m1").await.unwrap());
+    assert_eq!(kv.scard("s:1").await.unwrap(), 1);
+    assert!(kv.srem("s:1", "m1").await.unwrap());
+
+    // Wrongtype check
+    kv.hset("wrong:key", "f", "v").await.unwrap();
+    assert!(kv.get("wrong:key").await.is_err());
+}

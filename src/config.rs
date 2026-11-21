@@ -113,6 +113,10 @@ pub struct CacheConfig {
     #[serde(default)]
     pub redis_url: Option<String>,
 
+    /// 本地内存模式下的最大缓存条目容量上限（默认 100,000）
+    #[serde(default)]
+    pub max_capacity: Option<usize>,
+
     /// 各业务细粒度覆盖项
     #[serde(default)]
     pub entries: HashMap<String, CacheEntryConfig>,
@@ -130,6 +134,7 @@ impl Default for CacheConfig {
             ttl_jitter_ratio: default_jitter_ratio(),
             singleflight: true,
             redis_url: None,
+            max_capacity: None,
             entries: HashMap::new(),
         }
     }
@@ -188,15 +193,21 @@ impl CacheConfig {
         if ttl == 0 || self.ttl_jitter_ratio <= 0.0 {
             return ttl;
         }
-        // 使用高效伪随机哈希计算抖动，无需额外重型依赖
+        // 使用 SplitMix64 混淆时间戳与原子递增序列，消除微秒级时钟低位恒为 0 的周期偏差
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
         let now_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos() as u64)
             .unwrap_or(42);
-        let factor = (now_nanos % 200) as f64 / 100.0 - 1.0; // -1.0 .. +1.0
-        let delta = (ttl as f64 * self.ttl_jitter_ratio * factor).round() as i64;
-        let final_ttl = (ttl as i64 + delta).max(1) as u64;
-        final_ttl
+        let mut z = now_nanos
+            .wrapping_add(JITTER_SEQ.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z = z ^ (z >> 31);
+        let factor = (z % 2001) as f64 / 1000.0 - 1.0; // -1.0 .. +1.0
+        let delta = (ttl as f64 * self.ttl_jitter_ratio.clamp(0.0, 0.5) * factor).round() as i64;
+        (ttl as i64 + delta).max(1) as u64
     }
 
     /// 检查指定实体类型的实际缓存启用状态、生效策略与 TTL

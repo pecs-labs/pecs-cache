@@ -49,6 +49,11 @@ pub trait CacheStore: Send + Sync {
             "prefix eviction is not supported",
         ))
     }
+
+    /// 主动清理底层存储中已过期的缓存键（内存模式下释放过期条目，Redis 模式下默认由服务端定期清理返回 0）
+    async fn purge_expired(&self) -> CacheResult<usize> {
+        Ok(0)
+    }
 }
 
 /// 兼容老代码的特质别名

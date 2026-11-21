@@ -29,7 +29,13 @@ pub async fn create_dynamic_cache(config: CacheConfig) -> CacheResult<Arc<Dynami
                 "当前编译未开启 `redis` feature，无法使用 Redis 缓存后端",
             ));
         }
-        _ => Arc::new(LocalMemoryStore::new()),
+        _ => {
+            let store = match config.max_capacity {
+                Some(cap) => LocalMemoryStore::with_capacity(cap),
+                None => LocalMemoryStore::new(),
+            };
+            Arc::new(store)
+        }
     };
 
     Ok(Arc::new(DynamicCache::new(store, config)))

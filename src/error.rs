@@ -48,6 +48,10 @@ impl CacheError {
     pub fn config(msg: impl Into<String>) -> Self {
         Self::Config(msg.into())
     }
+
+    pub fn type_mismatch(msg: impl Into<String>) -> Self {
+        Self::TypeMismatch(msg.into())
+    }
 }
 
 /// 缓存统一 Result 类型

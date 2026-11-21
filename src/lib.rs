@@ -16,6 +16,7 @@ pub mod config;
 pub mod context;
 pub mod dynamic;
 pub mod error;
+pub mod kv;
 pub mod manager;
 pub mod policy;
 pub mod revision;
@@ -25,9 +26,12 @@ pub mod stats;
 pub mod traits;
 
 // 常用类型顶级扁平导出
-pub use backend::LocalMemoryStore;
+pub use backend::{
+    create_local_memory_manager, LocalMemory, LocalMemoryManager, LocalMemoryStore,
+};
 #[cfg(feature = "redis")]
 pub use backend::RedisStore;
+pub use kv::{KvBackend, KvBackendKind, KvStore};
 
 pub use config::{CacheConfig, CacheEntryConfig};
 pub use context::{CacheContextOpt, CacheOpts, SimpleContext};

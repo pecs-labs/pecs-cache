@@ -1048,6 +1048,16 @@ impl DynamicCache {
         Ok(count)
     }
 
+    /// 主动巡检并清理已过期的缓存键（内存模式下释放过期条目并计入淘汰指标）
+    #[inline]
+    pub async fn purge_expired(&self) -> CacheResult<usize> {
+        let count = self.store.purge_expired().await?;
+        if count > 0 {
+            self.stats.record_eviction(count as u64);
+        }
+        Ok(count)
+    }
+
     /// 获取并自动反序列化为 JSON 泛型对象
     #[inline]
     pub async fn get_json<V: DeserializeOwned>(&self, key: &str) -> CacheResult<Option<V>> {

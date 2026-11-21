@@ -3,28 +3,39 @@
 //! 纯 Rust 原生实现，零外部网络与存储依赖，提供毫秒/微秒级低延迟响应。
 //! 具备分段读写锁 (Sharded Locks) 降低并发竞争、容量上限与淘汰保护、统计指标可观测性。
 
-use crate::error::CacheResult;
+use crate::error::{CacheError, CacheResult};
 use crate::stats::{CacheStats, CacheStatsSummary};
 use crate::traits::CacheStore;
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 const DEFAULT_SHARD_COUNT: usize = 16;
 const DEFAULT_CAPACITY: usize = 100_000;
+pub const WRONGTYPE_ERR: &str =
+    "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+/// 存储在 LocalMemoryStore 中的具体数据类型（对齐 Redis 核心数据模型）
+#[derive(Clone, Debug)]
+pub(crate) enum MemoryValue {
+    String(String),
+    Hash(HashMap<String, String>),
+    List(VecDeque<String>),
+    Set(HashSet<String>),
+}
 
 /// 内部存储条目实体
 #[derive(Clone, Debug)]
-struct MemoryEntry {
-    value: String,
-    expires_at: Option<Instant>,
+pub(crate) struct MemoryEntry {
+    pub(crate) value: MemoryValue,
+    pub(crate) expires_at: Option<Instant>,
 }
 
 impl MemoryEntry {
     #[inline]
-    fn is_expired(&self) -> bool {
+    pub(crate) fn is_expired(&self) -> bool {
         if let Some(exp) = self.expires_at {
             Instant::now() >= exp
         } else {
@@ -33,7 +44,7 @@ impl MemoryEntry {
     }
 
     #[inline]
-    fn remaining_ttl_secs(&self) -> Option<i64> {
+    pub(crate) fn remaining_ttl_secs(&self) -> Option<i64> {
         match self.expires_at {
             Some(exp) => {
                 let now = Instant::now();
@@ -69,13 +80,19 @@ fn shard_idx(key: &str, shard_count: usize) -> usize {
 /// 5. 天然实现 `CacheStore`，支持 TTL、前缀批量删除 (`del_prefix`) 与计数器。
 #[derive(Clone)]
 pub struct LocalMemoryStore {
-    shards: Arc<Vec<RwLock<HashMap<String, MemoryEntry>>>>,
-    max_capacity_per_shard: usize,
-    revision: Arc<RwLock<crate::revision::RevisionClock>>,
-    stats: CacheStats,
+    pub(crate) shards: Arc<Vec<RwLock<HashMap<String, MemoryEntry>>>>,
+    pub(crate) max_capacity_per_shard: usize,
+    pub(crate) revision: Arc<RwLock<crate::revision::RevisionClock>>,
+    pub(crate) stats: CacheStats,
 }
 
 pub type LocalMemoryManager = LocalMemoryStore;
+pub type LocalMemory = LocalMemoryStore;
+
+/// 便捷工厂函数
+pub fn create_local_memory_manager() -> LocalMemoryStore {
+    LocalMemoryStore::new()
+}
 
 impl Default for LocalMemoryStore {
     fn default() -> Self {
@@ -116,32 +133,17 @@ impl LocalMemoryStore {
     }
 
     #[inline]
-    fn get_shard(&self, key: &str) -> &RwLock<HashMap<String, MemoryEntry>> {
+    pub(crate) fn get_shard(&self, key: &str) -> &RwLock<HashMap<String, MemoryEntry>> {
         let idx = shard_idx(key, self.shards.len());
         &self.shards[idx]
     }
 
-    /// 获取原始字符串值
-    pub async fn get(&self, key: &str) -> CacheResult<Option<String>> {
-        let shard = self.get_shard(key);
-        let map = shard.read().await;
-        if let Some(entry) = map.get(key) {
-            if !entry.is_expired() {
-                self.stats.record_hit();
-                return Ok(Some(entry.value.clone()));
-            }
-        }
-        self.stats.record_miss();
-        Ok(None)
-    }
-
-    /// 设置键值并指定过期时间（秒，None 为永不过期）
-    pub async fn set(&self, key: &str, value: &str, ttl_secs: Option<u64>) -> CacheResult<()> {
-        let expires_at = ttl_secs.map(|ttl| Instant::now() + std::time::Duration::from_secs(ttl));
-        let shard = self.get_shard(key);
-        let mut map = shard.write().await;
-
-        // 容量淘汰保护：若该分片超限，先淘汰过期 Key，若仍满淘汰最接近过期的 Key
+    /// 分片容量上限与淘汰保护：先淘汰过期 Key，若仍满淘汰最接近过期或首个 Key
+    pub(crate) fn ensure_shard_capacity(
+        &self,
+        map: &mut HashMap<String, MemoryEntry>,
+        key: &str,
+    ) {
         if map.len() >= self.max_capacity_per_shard && !map.contains_key(key) {
             let now = Instant::now();
             let before = map.len();
@@ -154,7 +156,6 @@ impl LocalMemoryStore {
                 self.stats.record_eviction(purged as u64);
             }
 
-            // 若仍超过容量，剔除一个最早过期的条目
             if map.len() >= self.max_capacity_per_shard {
                 let candidate = map
                     .iter()
@@ -171,28 +172,82 @@ impl LocalMemoryStore {
                 }
             }
         }
+    }
 
+    /// 获取原始字符串值
+    pub async fn get(&self, key: &str) -> CacheResult<Option<String>> {
+        let shard = self.get_shard(key);
+        let map = shard.read().await;
+        if let Some(entry) = map.get(key) {
+            if !entry.is_expired() {
+                return match &entry.value {
+                    MemoryValue::String(val) => {
+                        self.stats.record_hit();
+                        Ok(Some(val.clone()))
+                    }
+                    _ => Err(CacheError::type_mismatch(WRONGTYPE_ERR)),
+                };
+            }
+        }
+        self.stats.record_miss();
+        Ok(None)
+    }
+
+    /// 设置键值并指定过期时间（秒，None 为永不过期）
+    pub async fn set(&self, key: &str, value: &str, ttl_secs: Option<u64>) -> CacheResult<()> {
+        let expires_at = ttl_secs.map(|ttl| Instant::now() + Duration::from_secs(ttl));
+        let shard = self.get_shard(key);
+        let mut map = shard.write().await;
+        self.ensure_shard_capacity(&mut map, key);
         map.insert(
             key.to_string(),
             MemoryEntry {
-                value: value.to_string(),
+                value: MemoryValue::String(value.to_string()),
                 expires_at,
             },
         );
         Ok(())
     }
 
-    /// 删除指定键
+    /// 设置键值对并附带生存时间秒数 (SETEX key seconds value)
+    pub async fn set_ex(&self, key: &str, value: &str, ttl_secs: u64) -> CacheResult<()> {
+        self.set(key, value, Some(ttl_secs)).await
+    }
+
+    /// 删除指定键，若存在且未过期返回 true
     pub async fn del(&self, key: &str) -> CacheResult<bool> {
         let mut revision = self.revision.write().await;
         revision.invalidate(key, false);
         let shard = self.get_shard(key);
         let mut map = shard.write().await;
-        let removed = map.remove(key).is_some();
+        let removed = map.remove(key).is_some_and(|entry| !entry.is_expired());
         if removed {
             self.stats.record_eviction(1);
         }
         Ok(removed)
+    }
+
+    /// 批量删除指定 key，返回实际删除未过期 key 的数量
+    pub async fn del_many(&self, keys: &[&str]) -> CacheResult<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut revision = self.revision.write().await;
+        for key in keys {
+            revision.invalidate(key, false);
+        }
+        let mut count = 0;
+        for key in keys {
+            let shard = self.get_shard(key);
+            let mut map = shard.write().await;
+            if map.remove(*key).is_some_and(|entry| !entry.is_expired()) {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.stats.record_eviction(count as u64);
+        }
+        Ok(count)
     }
 
     /// 判断键是否存在且未过期
@@ -201,6 +256,24 @@ impl LocalMemoryStore {
         let map = shard.read().await;
         if let Some(entry) = map.get(key) {
             return Ok(!entry.is_expired());
+        }
+        Ok(false)
+    }
+
+    /// 为指定 key 设置生存时间秒数 (EXPIRE key seconds)
+    pub async fn expire(&self, key: &str, ttl_secs: u64) -> CacheResult<bool> {
+        if ttl_secs == 0 {
+            return self.del(key).await;
+        }
+        let shard = self.get_shard(key);
+        let mut map = shard.write().await;
+        if let Some(entry) = map.get_mut(key) {
+            if !entry.is_expired() {
+                entry.expires_at = Some(Instant::now() + Duration::from_secs(ttl_secs));
+                return Ok(true);
+            } else {
+                map.remove(key);
+            }
         }
         Ok(false)
     }
@@ -215,24 +288,36 @@ impl LocalMemoryStore {
         Ok(None)
     }
 
-    /// 删除指定前缀的所有键
+    /// 移除 key 的过期时间，使其持久化 (PERSIST key)
+    pub async fn persist(&self, key: &str) -> CacheResult<bool> {
+        let shard = self.get_shard(key);
+        let mut map = shard.write().await;
+        if let Some(entry) = map.get_mut(key) {
+            if !entry.is_expired() && entry.expires_at.is_some() {
+                entry.expires_at = None;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// 删除指定前缀的所有未过期键
     pub async fn del_prefix(&self, prefix: &str) -> CacheResult<usize> {
         let mut revision = self.revision.write().await;
         revision.invalidate(prefix, true);
         let mut total_deleted = 0;
         for shard in self.shards.iter() {
             let mut map = shard.write().await;
-            let keys_to_remove: Vec<String> = map
-                .keys()
-                .filter(|k| k.starts_with(prefix))
-                .cloned()
-                .collect();
-
-            let count = keys_to_remove.len();
-            for k in keys_to_remove {
-                map.remove(&k);
-            }
-            total_deleted += count;
+            map.retain(|k, entry| {
+                if k.starts_with(prefix) {
+                    if !entry.is_expired() {
+                        total_deleted += 1;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
         }
         if total_deleted > 0 {
             self.stats.record_eviction(total_deleted as u64);
@@ -244,11 +329,18 @@ impl LocalMemoryStore {
     pub async fn incr_by(&self, key: &str, delta: i64) -> CacheResult<i64> {
         let shard = self.get_shard(key);
         let mut map = shard.write().await;
+        let mut expires_at = None;
         let current_val = if let Some(entry) = map.get(key) {
             if entry.is_expired() {
                 0
             } else {
-                entry.value.parse::<i64>().unwrap_or(0)
+                expires_at = entry.expires_at;
+                match &entry.value {
+                    MemoryValue::String(s) => s.parse::<i64>().map_err(|_| {
+                        CacheError::type_mismatch("value is not an integer or out of range")
+                    })?,
+                    _ => return Err(CacheError::type_mismatch(WRONGTYPE_ERR)),
+                }
             }
         } else {
             0
@@ -256,25 +348,28 @@ impl LocalMemoryStore {
 
         let new_val = current_val
             .checked_add(delta)
-            .ok_or_else(|| crate::CacheError::backend("counter overflow"))?;
-        if !map.contains_key(key) && map.len() >= self.max_capacity_per_shard {
-            if let Some(candidate) = map.keys().next().cloned() {
-                map.remove(&candidate);
-                self.stats.record_eviction(1);
-            }
-        }
-        let expires_at = map
-            .get(key)
-            .filter(|e| !e.is_expired())
-            .and_then(|e| e.expires_at);
+            .ok_or_else(|| CacheError::backend("increment or decrement would overflow"))?;
+        self.ensure_shard_capacity(&mut map, key);
         map.insert(
             key.to_string(),
             MemoryEntry {
-                value: new_val.to_string(),
+                value: MemoryValue::String(new_val.to_string()),
                 expires_at,
             },
         );
         Ok(new_val)
+    }
+
+    /// 原子自增别名 (INCR / INCRBY)
+    #[inline]
+    pub async fn incr(&self, key: &str, delta: i64) -> CacheResult<i64> {
+        self.incr_by(key, delta).await
+    }
+
+    /// 原子自减别名 (DECR / DECRBY)
+    #[inline]
+    pub async fn decr(&self, key: &str, delta: i64) -> CacheResult<i64> {
+        self.incr_by(key, -delta).await
     }
 
     /// 清空所有数据
@@ -332,6 +427,25 @@ impl LocalMemoryStore {
     pub async fn is_empty(&self) -> bool {
         self.len().await == 0
     }
+
+    /// 返回当前未过期键的数量 (DBSIZE)
+    #[inline]
+    pub async fn dbsize(&self) -> usize {
+        self.len().await
+    }
+
+    /// 清空当前内存数据库的所有数据 (FLUSHDB)
+    #[inline]
+    pub async fn flushdb(&self) -> CacheResult<()> {
+        self.clear().await;
+        Ok(())
+    }
+
+    /// 主动扫描并清理所有已过期的 key，返回实际清理的数量 (Reaper / Eviction)
+    #[inline]
+    pub async fn cleanup_expired(&self) -> usize {
+        self.purge_expired().await
+    }
 }
 
 #[async_trait]
@@ -374,5 +488,9 @@ impl CacheStore for LocalMemoryStore {
 
     async fn del_prefix(&self, prefix: &str) -> CacheResult<usize> {
         self.del_prefix(prefix).await
+    }
+
+    async fn purge_expired(&self) -> CacheResult<usize> {
+        Ok(self.purge_expired().await)
     }
 }

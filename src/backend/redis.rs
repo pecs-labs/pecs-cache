@@ -80,6 +80,39 @@ impl RedisStore {
     pub fn connection_manager(&self) -> ConnectionManager {
         self.manager.clone()
     }
+
+    /// 生产安全的模式键扫描（使用非阻塞 SCAN 替代 KEYS，并自动排除内部版本元数据键）
+    pub async fn scan_keys(&self, pattern: Option<&str>) -> CacheResult<Vec<String>> {
+        let mut conn = self.manager.clone();
+        let pat = pattern.unwrap_or("*");
+        let mut cursor: u64 = 0;
+        let mut matched = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        loop {
+            let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(pat)
+                .arg("COUNT")
+                .arg(100)
+                .query_async(&mut conn)
+                .await
+                .map_err(|e| CacheError::backend(format!("Redis SCAN 失败: {e}")))?;
+
+            for k in keys {
+                if k != REVISION_KEY && seen.insert(k.clone()) {
+                    matched.push(k);
+                }
+            }
+
+            cursor = next_cursor;
+            if cursor == 0 {
+                break;
+            }
+        }
+        Ok(matched)
+    }
 }
 
 #[async_trait]
@@ -124,6 +157,8 @@ impl CacheStore for RedisStore {
             if current ~= ARGV[1] then return 0 end
             if ARGV[3] == '' then
                 redis.call('SET', KEYS[2], ARGV[2])
+            elseif ARGV[3] == '0' then
+                redis.call('DEL', KEYS[2])
             else
                 redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
             end
@@ -148,10 +183,16 @@ impl CacheStore for RedisStore {
 
     async fn set(&self, key: &str, value: &str, ttl_secs: Option<u64>) -> CacheResult<()> {
         let mut conn = self.manager.clone();
-        if let Some(ttl) = ttl_secs {
-            let _: () = conn.set_ex(key, value, ttl).await?;
-        } else {
-            let _: () = conn.set(key, value).await?;
+        match ttl_secs {
+            Some(0) => {
+                let _: usize = conn.del(key).await?;
+            }
+            Some(ttl) => {
+                let _: () = conn.set_ex(key, value, ttl).await?;
+            }
+            None => {
+                let _: () = conn.set(key, value).await?;
+            }
         }
         Ok(())
     }
@@ -172,7 +213,7 @@ impl CacheStore for RedisStore {
         // Invalidate in-flight loaders before beginning the non-atomic scan.
         let field = crate::revision::invalidation_scope(prefix, true).unwrap_or_else(|| "*".into());
         let _: usize = conn
-            .hset(REVISION_KEY, field, uuid::Uuid::new_v4().to_string())
+            .hset(REVISION_KEY, &field, uuid::Uuid::new_v4().to_string())
             .await?;
         let escaped: String = prefix
             .chars()
@@ -214,6 +255,13 @@ impl CacheStore for RedisStore {
             if cursor == 0 {
                 break;
             }
+        }
+
+        // Post-fence: invalidate any loader that started during the non-atomic SCAN loop.
+        if total_deleted > 0 {
+            let _: usize = conn
+                .hset(REVISION_KEY, &field, uuid::Uuid::new_v4().to_string())
+                .await?;
         }
 
         Ok(total_deleted)
