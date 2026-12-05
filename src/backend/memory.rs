@@ -327,6 +327,15 @@ impl LocalMemoryStore {
 
     /// 原子自增 (INCRBY)
     pub async fn incr_by(&self, key: &str, delta: i64) -> CacheResult<i64> {
+        self.incr_with_ttl(key, delta, None).await
+    }
+
+    pub(crate) async fn incr_with_ttl(
+        &self,
+        key: &str,
+        delta: i64,
+        ttl: Option<Duration>,
+    ) -> CacheResult<i64> {
         let shard = self.get_shard(key);
         let mut map = shard.write().await;
         let mut expires_at = None;
@@ -346,6 +355,13 @@ impl LocalMemoryStore {
             0
         };
 
+        if let (None, Some(ttl)) = (expires_at, ttl) {
+            expires_at = Some(
+                Instant::now()
+                    .checked_add(ttl)
+                    .ok_or_else(|| CacheError::backend("counter TTL out of range"))?,
+            );
+        }
         let new_val = current_val
             .checked_add(delta)
             .ok_or_else(|| CacheError::backend("increment or decrement would overflow"))?;

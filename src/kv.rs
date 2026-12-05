@@ -323,6 +323,38 @@ impl KvStore {
         }
     }
 
+    /// Increment atomically and set a TTL if the counter has none.
+    /// An existing expiration keeps its original deadline.
+    pub async fn incr_with_ttl(&self, key: &str, delta: i64, ttl_secs: u64) -> CacheResult<i64> {
+        // Redis represents expiry timestamps as signed milliseconds.
+        let ttl_secs = ttl_secs.max(1);
+        if ttl_secs > i64::MAX as u64 / 2_000 {
+            return Err(crate::error::CacheError::backend("counter TTL out of range"));
+        }
+        match self.backend.as_ref() {
+            #[cfg(feature = "redis")]
+            KvBackend::Redis(mgr) => {
+                let mut conn = mgr.clone();
+                let result: String = redis::Script::new(
+                    "redis.call('INCRBY', KEYS[1], ARGV[1]);
+                     if redis.call('PTTL', KEYS[1]) == -1 then
+                         redis.call('EXPIRE', KEYS[1], ARGV[2]);
+                     end;
+                     return redis.call('GET', KEYS[1])",
+                )
+                .key(key)
+                .arg(delta)
+                .arg(ttl_secs)
+                .invoke_async(&mut conn)
+                .await?;
+                result.parse().map_err(|_| crate::error::CacheError::backend("invalid counter"))
+            }
+            KvBackend::Memory(mem) => {
+                mem.incr_with_ttl(key, delta, Some(std::time::Duration::from_secs(ttl_secs))).await
+            }
+        }
+    }
+
     /// 将 key 储存的数字值按 delta 递减 (DECR / DECRBY)
     pub async fn decr(&self, key: &str, delta: i64) -> CacheResult<i64> {
         self.incr(key, -delta).await

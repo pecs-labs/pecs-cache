@@ -130,3 +130,24 @@ async fn test_kv_store_and_rich_data_structures() {
     kv.hset("wrong:key", "f", "v").await.unwrap();
     assert!(kv.get("wrong:key").await.is_err());
 }
+
+#[tokio::test]
+async fn atomic_counter_keeps_original_expiry_and_reclaims_memory() {
+    let store = pecs_cache::KvStore::new_memory();
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let store = store.clone();
+        tasks.spawn(async move { store.incr_with_ttl("budget", 1, 1).await.unwrap() });
+    }
+    let mut counts = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        counts.push(result.unwrap());
+    }
+    counts.sort_unstable();
+    assert_eq!(counts, (1..=32).collect::<Vec<_>>());
+    assert_eq!(store.incr_with_ttl("budget", 1, 30).await.unwrap(), 33);
+    assert!(store.ttl("budget").await.unwrap().unwrap() <= 1);
+    sleep(Duration::from_millis(1100)).await;
+    assert_eq!(store.cleanup_expired().await, 1);
+    assert_eq!(store.incr_with_ttl("budget", 1, 30).await.unwrap(), 1);
+}
