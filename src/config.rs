@@ -1,6 +1,7 @@
 //! 配置模型定义
 
 use crate::policy::CacheStrategy;
+use crate::selection::{BackendMode, RedisUnavailablePolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -10,10 +11,6 @@ fn default_true() -> bool {
 
 fn default_prefix() -> String {
     "app_cache_".to_string()
-}
-
-fn default_backend() -> String {
-    "memory".to_string()
 }
 
 fn default_ttl() -> u64 {
@@ -85,9 +82,13 @@ pub struct CacheConfig {
     #[serde(default = "default_prefix")]
     pub prefix: String,
 
-    /// 存储驱动类型："memory" 或 "redis"
-    #[serde(default = "default_backend")]
-    pub backend: String,
+    /// 存储后端模式：`auto`（默认，Redis 可用则用）| `memory` | `redis`
+    #[serde(default)]
+    pub backend: BackendMode,
+
+    /// 期望使用 Redis 但不可用时的处理：`fallback`（默认，降级内存）| `fail`（启动失败）
+    #[serde(default)]
+    pub on_redis_unavailable: RedisUnavailablePolicy,
 
     /// 全局默认过期时间（秒）
     #[serde(default = "default_ttl")]
@@ -127,7 +128,8 @@ impl Default for CacheConfig {
         Self {
             enable: true,
             prefix: default_prefix(),
-            backend: default_backend(),
+            backend: BackendMode::default(),
+            on_redis_unavailable: RedisUnavailablePolicy::default(),
             ttl_seconds: default_ttl(),
             cache_null: true,
             null_ttl_seconds: default_null_ttl(),
@@ -156,7 +158,7 @@ impl CacheConfig {
     pub fn memory(prefix: impl Into<String>) -> Self {
         Self {
             prefix: prefix.into(),
-            backend: "memory".to_string(),
+            backend: BackendMode::Memory,
             ..Self::default()
         }
     }
@@ -165,7 +167,7 @@ impl CacheConfig {
     pub fn redis(prefix: impl Into<String>, redis_url: impl Into<String>) -> Self {
         Self {
             prefix: prefix.into(),
-            backend: "redis".to_string(),
+            backend: BackendMode::Redis,
             redis_url: Some(redis_url.into()),
             ..Self::default()
         }

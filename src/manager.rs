@@ -1,42 +1,46 @@
 //! 便捷工厂与管理器构建器
 
-use crate::backend::LocalMemoryStore;
-#[cfg(feature = "redis")]
-use crate::backend::RedisStore;
 use crate::config::CacheConfig;
 use crate::dynamic::DynamicCache;
-use crate::error::{CacheError, CacheResult};
+use crate::error::CacheResult;
+use crate::kv::KvStore;
+use crate::selection::select_kv_store;
 use crate::traits::CacheStore;
 use std::sync::Arc;
 
 /// 快速根据配置初始化 DynamicCache 实例
 ///
-/// - 若 `backend == "redis"`：自动根据 `config.redis_url` 建立连接（需启用 `redis` feature）
-/// - 若 `backend == "memory"` 或未指定：创建基于内存的 `LocalMemoryStore`
+/// 后端由 `config.backend`（auto | memory | redis）决定，Redis 连接参数取自 `config.redis_url`；
+/// 期望 Redis 但不可用时按 `config.on_redis_unavailable`（fallback | fail）处理。
 pub async fn create_dynamic_cache(config: CacheConfig) -> CacheResult<Arc<DynamicCache>> {
-    let store: Arc<dyn CacheStore> = match config.backend.to_lowercase().as_str() {
-        #[cfg(feature = "redis")]
-        "redis" => {
-            let url = config.redis_url.as_ref().ok_or_else(|| {
-                CacheError::config("当 backend 为 redis 时，必须在 CacheConfig 中指定 redis_url")
-            })?;
-            let redis_store = RedisStore::connect(url).await?;
-            Arc::new(redis_store)
-        }
-        #[cfg(not(feature = "redis"))]
-        "redis" => {
-            return Err(CacheError::config(
-                "当前编译未开启 `redis` feature，无法使用 Redis 缓存后端",
-            ));
-        }
-        _ => {
-            let store = match config.max_capacity {
-                Some(cap) => LocalMemoryStore::with_capacity(cap),
-                None => LocalMemoryStore::new(),
-            };
-            Arc::new(store)
-        }
-    };
+    let redis_url = config
+        .redis_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string);
 
+    let kv = select_kv_store(
+        config.backend,
+        config.on_redis_unavailable,
+        redis_url.is_some(),
+        config.max_capacity,
+        || connect_redis(redis_url.unwrap_or_default()),
+    )
+    .await?;
+
+    let store: Arc<dyn CacheStore> = Arc::new(kv);
     Ok(Arc::new(DynamicCache::new(store, config)))
+}
+
+#[cfg(feature = "redis")]
+async fn connect_redis(url: String) -> CacheResult<KvStore> {
+    KvStore::connect_redis(&url).await
+}
+
+#[cfg(not(feature = "redis"))]
+async fn connect_redis(_url: String) -> CacheResult<KvStore> {
+    Err(crate::error::CacheError::config(
+        "当前编译未开启 `redis` feature，无法使用 Redis 缓存后端",
+    ))
 }

@@ -21,6 +21,10 @@ pub mod manager;
 pub mod policy;
 pub mod revision;
 pub use revision::CacheRevision;
+pub mod selection;
+pub use selection::{
+    deserialize_opt_backend_mode, select_kv_store, BackendMode, RedisUnavailablePolicy,
+};
 pub mod singleflight;
 pub mod stats;
 pub mod traits;
