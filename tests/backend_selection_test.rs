@@ -52,7 +52,9 @@ async fn auto_mode_uses_memory_when_redis_disabled() {
 #[tokio::test]
 async fn auto_and_redis_modes_pick_redis_when_reachable() {
     for mode in [Auto, Redis] {
-        let kv = select_kv_store(mode, Fail, true, None, fake_redis_ok).await.unwrap();
+        let kv = select_kv_store(mode, Fail, true, None, fake_redis_ok)
+            .await
+            .unwrap();
         assert!(picked_redis(&kv).await, "mode={mode}");
     }
 }

@@ -126,7 +126,9 @@ impl LocalMemoryStore {
                 return Ok(true);
             }
             return match &mut entry.value {
-                MemoryValue::Hash(h) => Ok(h.insert(field.to_string(), value.to_string()).is_none()),
+                MemoryValue::Hash(h) => {
+                    Ok(h.insert(field.to_string(), value.to_string()).is_none())
+                }
                 _ => Err(CacheError::type_mismatch(WRONGTYPE_ERR)),
             };
         }
@@ -345,7 +347,11 @@ impl LocalMemoryStore {
                         if len == 0 {
                             return Ok(Vec::new());
                         }
-                        let norm_start = if start < 0 { (len + start).max(0) } else { start };
+                        let norm_start = if start < 0 {
+                            (len + start).max(0)
+                        } else {
+                            start
+                        };
                         let norm_stop = if stop < 0 { len + stop } else { stop };
                         if norm_start >= len || norm_start > norm_stop || norm_stop < 0 {
                             return Ok(Vec::new());

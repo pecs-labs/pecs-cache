@@ -12,8 +12,7 @@
 //! ```
 
 use pecs_cache::{
-    cache_evict, cache_page, cache_policy, cacheable, CacheConfig, CacheOpts, DynamicCache,
-    KvStore,
+    cache_evict, cache_page, cache_policy, cacheable, CacheConfig, CacheOpts, DynamicCache, KvStore,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -92,7 +91,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let o1 = svc.get_order(1, &alice_ctx).await?;
     let o2 = svc.get_order(1, &alice_ctx).await?;
     assert_eq!(o1, o2);
-    println!("✅ 详情查询 2 次后实际 DB 回源次数: {}", svc.db_hits.load(Ordering::SeqCst));
+    println!(
+        "✅ 详情查询 2 次后实际 DB 回源次数: {}",
+        svc.db_hits.load(Ordering::SeqCst)
+    );
 
     // 2. 查询不存在的记录 (id=404)，触发防穿透空值占位缓存
     let _ = svc.get_order(404, &alice_ctx).await?;
@@ -100,7 +102,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("🛡️ 防穿透查询后统计快照: {:?}", cache.stats());
 
     // 3. 分页缓存与管理员代客操作精准淘汰
-    let q = OrderQuery { page: 1, status: "paid".into() };
+    let q = OrderQuery {
+        page: 1,
+        status: "paid".into(),
+    };
     let _ = svc.list_orders(q.clone(), &alice_ctx).await?;
     svc.admin_update_order(1, "alice").await?;
     let _ = svc.list_orders(q, &alice_ctx).await?;

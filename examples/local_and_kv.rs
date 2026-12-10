@@ -48,7 +48,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 5. List 队列与 Set 集合操作
     kv.rpush("mq:events", "user_login").await?;
     kv.rpush("mq:events", "order_paid").await?;
-    println!("📬 队列当前事件: {:?}", kv.lrange("mq:events", 0, -1).await?);
+    println!(
+        "📬 队列当前事件: {:?}",
+        kv.lrange("mq:events", 0, -1).await?
+    );
 
     kv.sadd("online:users", "1001").await?;
     kv.sadd("online:users", "1002").await?;
@@ -58,7 +61,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     kv.set_ex("temp:ephemeral", "gone_soon", 1).await?;
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let purged = kv.cleanup_expired().await;
-    println!("🧹 Reaper 主动回收过期键数量: {purged}, 当前有效键总数: {}", kv.dbsize().await);
+    println!(
+        "🧹 Reaper 主动回收过期键数量: {purged}, 当前有效键总数: {}",
+        kv.dbsize().await
+    );
 
     Ok(())
 }

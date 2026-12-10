@@ -140,8 +140,13 @@ impl KvStore {
         match self.backend.as_ref() {
             #[cfg(feature = "redis")]
             KvBackend::Redis(mgr) => {
-                CacheStore::set(&RedisStore::from_manager(mgr.clone()), key, value, Some(ttl_secs))
-                    .await
+                CacheStore::set(
+                    &RedisStore::from_manager(mgr.clone()),
+                    key,
+                    value,
+                    Some(ttl_secs),
+                )
+                .await
             }
             KvBackend::Memory(mem) => mem.set_ex(key, value, ttl_secs).await,
         }
@@ -329,7 +334,9 @@ impl KvStore {
         // Redis represents expiry timestamps as signed milliseconds.
         let ttl_secs = ttl_secs.max(1);
         if ttl_secs > i64::MAX as u64 / 2_000 {
-            return Err(crate::error::CacheError::backend("counter TTL out of range"));
+            return Err(crate::error::CacheError::backend(
+                "counter TTL out of range",
+            ));
         }
         match self.backend.as_ref() {
             #[cfg(feature = "redis")]
@@ -347,10 +354,13 @@ impl KvStore {
                 .arg(ttl_secs)
                 .invoke_async(&mut conn)
                 .await?;
-                result.parse().map_err(|_| crate::error::CacheError::backend("invalid counter"))
+                result
+                    .parse()
+                    .map_err(|_| crate::error::CacheError::backend("invalid counter"))
             }
             KvBackend::Memory(mem) => {
-                mem.incr_with_ttl(key, delta, Some(std::time::Duration::from_secs(ttl_secs))).await
+                mem.incr_with_ttl(key, delta, Some(std::time::Duration::from_secs(ttl_secs)))
+                    .await
             }
         }
     }

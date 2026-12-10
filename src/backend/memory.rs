@@ -14,8 +14,7 @@ use tokio::sync::RwLock;
 
 const DEFAULT_SHARD_COUNT: usize = 16;
 const DEFAULT_CAPACITY: usize = 100_000;
-pub const WRONGTYPE_ERR: &str =
-    "WRONGTYPE Operation against a key holding the wrong kind of value";
+pub const WRONGTYPE_ERR: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
 /// 存储在 LocalMemoryStore 中的具体数据类型（对齐 Redis 核心数据模型）
 #[derive(Clone, Debug)]
@@ -139,11 +138,7 @@ impl LocalMemoryStore {
     }
 
     /// 分片容量上限与淘汰保护：先淘汰过期 Key，若仍满淘汰最接近过期或首个 Key
-    pub(crate) fn ensure_shard_capacity(
-        &self,
-        map: &mut HashMap<String, MemoryEntry>,
-        key: &str,
-    ) {
+    pub(crate) fn ensure_shard_capacity(&self, map: &mut HashMap<String, MemoryEntry>, key: &str) {
         if map.len() >= self.max_capacity_per_shard && !map.contains_key(key) {
             let now = Instant::now();
             let before = map.len();

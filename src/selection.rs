@@ -127,7 +127,9 @@ where
             Ok(memory())
         }
         RedisUnavailablePolicy::Fail => {
-            tracing::error!("❌ 缓存后端初始化失败（mode={mode}，on_redis_unavailable=fail）：{reason}");
+            tracing::error!(
+                "❌ 缓存后端初始化失败（mode={mode}，on_redis_unavailable=fail）：{reason}"
+            );
             Err(CacheError::config(format!(
                 "缓存后端要求 Redis 但不可用（on_redis_unavailable=fail）：{reason}"
             )))

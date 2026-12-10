@@ -95,7 +95,10 @@ async fn test_kv_store_and_rich_data_structures() {
     // String & Batch
     assert!(kv.set_nx("nx_key", "v1", Some(60)).await.unwrap());
     assert!(!kv.set_nx("nx_key", "v2", None).await.unwrap());
-    assert_eq!(kv.getset("nx_key", "v3").await.unwrap().as_deref(), Some("v1"));
+    assert_eq!(
+        kv.getset("nx_key", "v3").await.unwrap().as_deref(),
+        Some("v1")
+    );
     kv.mset(&[("mk1", "mv1"), ("mk2", "mv2")]).await.unwrap();
     assert_eq!(
         kv.mget(&["mk1", "mk2", "missing"]).await.unwrap(),

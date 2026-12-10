@@ -30,11 +30,9 @@ pub mod stats;
 pub mod traits;
 
 // 常用类型顶级扁平导出
-pub use backend::{
-    create_local_memory_manager, LocalMemory, LocalMemoryManager, LocalMemoryStore,
-};
 #[cfg(feature = "redis")]
 pub use backend::RedisStore;
+pub use backend::{create_local_memory_manager, LocalMemory, LocalMemoryManager, LocalMemoryStore};
 pub use kv::{KvBackend, KvBackendKind, KvStore};
 
 pub use config::{CacheConfig, CacheEntryConfig};

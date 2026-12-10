@@ -202,8 +202,8 @@ impl CacheConfig {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos() as u64)
             .unwrap_or(42);
-        let mut z = now_nanos
-            .wrapping_add(JITTER_SEQ.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed));
+        let mut z =
+            now_nanos.wrapping_add(JITTER_SEQ.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed));
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
         z = z ^ (z >> 31);
