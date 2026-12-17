@@ -65,8 +65,10 @@ pub trait CachePolicy: Send + Sync {
 /// 声明式缓存策略绑定宏
 ///
 /// 供业务层极简声明实体所绑定的缓存策略与生命周期：
-/// ```rust,ignore
-/// use pecs_cache::{cache_policy, CacheStrategy};
+/// ```rust
+/// use pecs_cache::cache_policy;
+/// # struct UserBo;
+/// # struct WikiNode;
 ///
 /// // 声明 UserBo 使用 Subject 隔离策略，默认缓存 600 秒
 /// cache_policy!(UserBo, biz = "user", strategy = Subject, ttl = 600);
