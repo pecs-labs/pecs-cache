@@ -24,6 +24,14 @@
 
 ---
 
+## CacheEngine：缓存优先的数据访问入口
+
+在已有 `Arc<DynamicCache>` 上构造并共享一个 `CacheEngine`，支持缓存优先读取、分页查询、合并回源、提交后主动预热及失效。正常缓存命中只执行一次 GET；真正回源默认最多 16 个并发（每个共享 Engine，非全局数据库连接上限）。不增加环境变量或依赖。
+
+完整用法与一致性边界见 [Cache Engine 设计](docs/CACHE_ENGINE.md)。不提供透明 SQL 拦截，不接管数据库事务，不使用 Redis 锁。
+
+---
+
 ## 📦 安装与特性 (Features)
 
 在你的 `Cargo.toml` 中引入：

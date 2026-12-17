@@ -15,6 +15,7 @@ pub mod backend;
 pub mod config;
 pub mod context;
 pub mod dynamic;
+pub mod engine;
 pub mod error;
 pub mod kv;
 pub mod manager;
@@ -41,6 +42,7 @@ pub use dynamic::{
     query_fingerprint, CacheLookup, DynamicCache, DynamicCacheItem, DynamicCachePage,
     NULL_CACHE_SENTINEL,
 };
+pub use engine::CacheEngine;
 pub use error::{CacheError, CacheResult};
 pub use manager::create_dynamic_cache;
 pub use policy::{CachePolicy, CacheStrategy};

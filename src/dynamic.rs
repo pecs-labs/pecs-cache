@@ -482,12 +482,8 @@ impl DynamicCache {
 
         let key = self.build_key(T::BIZ, &scope, id_str);
 
-        let (flight_key, store) = self
-            .load_context(&key, if allow_null { "optional" } else { "required" })
-            .await;
-
-        // 1. 快速路径：先查缓存
-        if let Ok(Some(raw)) = store.get(&key).await {
+        // 正常命中只需要一次 GET；revision 仅保护未命中后的回填。
+        if let Ok(Some(raw)) = self.store.get(&key).await {
             if allow_null && raw == NULL_CACHE_SENTINEL {
                 self.stats.record_null_hit();
                 tracing::debug!(biz = %T::BIZ, key = %key, "⚡ [Cache HIT: NULL_SENTINEL] 防穿透命中");
@@ -503,6 +499,9 @@ impl DynamicCache {
         self.stats.record_miss();
         tracing::debug!(biz = %T::BIZ, key = %key, "💨 [Cache MISS] 执行回源查库");
 
+        let (flight_key, store) = self
+            .load_context(&key, if allow_null { "optional" } else { "required" })
+            .await;
         let use_singleflight = self.config.resolve_singleflight::<T>();
         let (null_enabled, null_ttl) = self.config.resolve_null_cache::<T>();
         let null_enabled = null_enabled && allow_null;
@@ -647,9 +646,8 @@ impl DynamicCache {
         };
         let key = self.build_page_key(T::BIZ, &scope, &fingerprint);
 
-        let (flight_key, store) = self.load_context(&key, "page").await;
-
-        if let Ok(Some(cached_page)) = store.get_json::<P>(&key).await {
+        // 分页命中也不需要访问 revision。
+        if let Ok(Some(cached_page)) = self.store.get_json::<P>(&key).await {
             self.stats.record_hit();
             tracing::debug!(biz = %T::BIZ, key = %key, "⚡ [Cache HIT] 命中分页缓存");
             return Ok(cached_page);
@@ -658,6 +656,7 @@ impl DynamicCache {
         self.stats.record_miss();
         tracing::debug!(biz = %T::BIZ, key = %key, "💨 [Cache MISS] 执行分页查库");
 
+        let (flight_key, store) = self.load_context(&key, "page").await;
         let use_singleflight = self.config.resolve_singleflight::<T>();
 
         if use_singleflight {
