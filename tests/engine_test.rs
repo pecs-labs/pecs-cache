@@ -4,7 +4,7 @@ use pecs_cache::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use tokio::sync::Notify;
@@ -113,16 +113,23 @@ struct CountingStore {
     inner: LocalMemoryStore,
     reads: AtomicUsize,
     revisions: AtomicUsize,
+    unavailable: AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl CacheStore for CountingStore {
     async fn get(&self, key: &str) -> CacheResult<Option<String>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(pecs_cache::CacheError::backend("cache unavailable"));
+        }
         CacheStore::get(&self.inner, key).await
     }
     async fn revision(&self, key: &str) -> CacheResult<Option<CacheRevision>> {
         self.revisions.fetch_add(1, Ordering::SeqCst);
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(pecs_cache::CacheError::backend("cache unavailable"));
+        }
         CacheStore::revision(&self.inner, key).await
     }
     async fn set_if_revision(&self, key: &str, value: &str, ttl: Option<u64>, revision: &CacheRevision) -> CacheResult<bool> {
@@ -148,6 +155,7 @@ async fn hot_detail_and_page_hits_use_one_get_and_no_revision() {
         inner: LocalMemoryStore::new(),
         reads: AtomicUsize::new(0),
         revisions: AtomicUsize::new(0),
+        unavailable: AtomicBool::new(false),
     });
     let engine = CacheEngine::new(Arc::new(DynamicCache::new(store.clone(), CacheConfig::default())));
     let ctx = SimpleContext::new().with_user_id("a");
@@ -195,4 +203,25 @@ async fn distinct_key_loaders_share_bounded_concurrency() {
     }
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert!(peak.load(Ordering::SeqCst) <= 16);
+}
+
+#[tokio::test]
+async fn unavailable_cache_falls_back_without_unfenced_backfill() {
+    let store = Arc::new(CountingStore {
+        inner: LocalMemoryStore::new(),
+        reads: AtomicUsize::new(0),
+        revisions: AtomicUsize::new(0),
+        unavailable: AtomicBool::new(true),
+    });
+    let engine = CacheEngine::new(Arc::new(DynamicCache::new(store.clone(), CacheConfig::default())));
+    let ctx = SimpleContext::new().with_user_id("a");
+    let result = engine.get_or_load("one", &ctx, || async {
+        Ok::<_, String>(Some(record("during outage")))
+    }).await.unwrap();
+    assert_eq!(result, Some(record("during outage")));
+    store.unavailable.store(false, Ordering::SeqCst);
+    let fresh = engine.get_or_load("one", &ctx, || async {
+        Ok::<_, String>(Some(record("after outage")))
+    }).await.unwrap();
+    assert_eq!(fresh, Some(record("after outage")));
 }
