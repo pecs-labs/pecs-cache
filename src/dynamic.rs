@@ -739,6 +739,30 @@ impl DynamicCache {
         }
     }
 
+    /// Evict exactly the current detail key (no prefix scan or legacy keys).
+    /// Use only when the writer knows the complete canonical cache identity.
+    /// The backend DEL still advances its revision fence against old loaders.
+    pub async fn evict_exact_with_ctx<T: CachePolicy>(
+        &self,
+        id: &str,
+        ctx: &impl CacheContext,
+    ) -> CacheResult<()> {
+        let (enabled, strategy, _) = self.resolve_policy::<T>();
+        if !enabled || strategy == CacheStrategy::None {
+            return Ok(());
+        }
+        let scope = self.resolve_scope::<T>(ctx);
+        if scope == "none" || scope == "anon" {
+            return Ok(());
+        }
+        let key = self.build_key(T::BIZ, &scope, id);
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.store.del(&key))
+            .await
+            .map_err(|_| crate::CacheError::backend("Scoped cache eviction timed out"))??;
+        self.stats.record_eviction(1);
+        Ok(())
+    }
+
     /// 主动失效特定 Scope 下的单条详情缓存
     pub async fn evict_scoped<T: CachePolicy>(&self, scope: &str, id: &str) -> CacheResult<()> {
         let key = self.build_key(T::BIZ, scope, id);

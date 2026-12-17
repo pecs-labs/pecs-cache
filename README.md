@@ -312,3 +312,8 @@ self.cache.get_with_ctx::<OrderBo, _>(&id_str, &param.context).await
   单个值大小不受限；淘汰算法不是 LRU，过期条目通过写入压力或 `purge_expired` 回收。
 - `query_fingerprint` 现在返回 `CacheResult<String>`；序列化失败的分页查询直接回源。
   `build_page_prefix` 现在包含 Scope 后面的终止冒号，分页 Key 格式保持不变。
+
+
+### Exact-scope write eviction
+
+`#[cache_evict(Entity, id = id, ctx = ctx, scoped)]` deletes only the resolved detail key and preserves the existing revision fence. It does not scan prefixes or evict pages; use it only when the writer knows the canonical read scope. Default eviction behavior is unchanged. Add `always` at a transaction commit boundary if an error may mean the commit response was lost: invalidate on either outcome without converting the business error to success. Never place the aspect inside an uncommitted transaction. Scoped eviction is bounded to two seconds; failure is logged and the cache TTL remains a recovery backstop.

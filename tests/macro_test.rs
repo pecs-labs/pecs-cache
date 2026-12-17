@@ -205,3 +205,37 @@ async fn test_macro_with_subject_opts() {
     let _ = svc.get_config(1, "dev_alpha").await.unwrap();
     assert_eq!(db_calls.load(Ordering::SeqCst), 4);
 }
+
+
+#[cache_evict(User, id = id, ctx = ctx, cache = cache, scoped)]
+async fn scoped_write(cache: &DynamicCache, id: u64, ctx: &SimpleContext, ok: bool) -> Result<(), String> {
+    if ok { Ok(()) } else { Err("rolled back".into()) }
+}
+
+#[cache_evict(User, id = id, ctx = ctx, cache = cache, scoped, always)]
+async fn ambiguous_commit(cache: &DynamicCache, id: u64, ctx: &SimpleContext) -> Result<(), String> {
+    Err("unknown commit outcome".into())
+}
+
+#[tokio::test]
+async fn scoped_eviction_preserves_other_scope_and_always_handles_unknown_commit() {
+    let svc = UserService {
+        cache: Arc::new(DynamicCache::new(Arc::new(LocalMemoryStore::new()), CacheConfig::default())),
+        db_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let a = SimpleContext::uid("alice");
+    let b = SimpleContext::uid("bob");
+    svc.get_user(1, &a).await.unwrap();
+    svc.get_user(1, &b).await.unwrap();
+    assert!(scoped_write(&svc.cache, 1, &a, false).await.is_err());
+    svc.get_user(1, &a).await.unwrap();
+    assert_eq!(svc.db_calls.load(Ordering::SeqCst), 2);
+    scoped_write(&svc.cache, 1, &a, true).await.unwrap();
+    svc.get_user(1, &a).await.unwrap();
+    svc.get_user(1, &b).await.unwrap();
+    assert_eq!(svc.db_calls.load(Ordering::SeqCst), 3);
+    assert!(ambiguous_commit(&svc.cache, 1, &a).await.is_err());
+    svc.get_user(1, &a).await.unwrap();
+    svc.get_user(1, &b).await.unwrap();
+    assert_eq!(svc.db_calls.load(Ordering::SeqCst), 4);
+}

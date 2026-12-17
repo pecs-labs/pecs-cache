@@ -90,6 +90,8 @@ struct CacheEvictArgs {
     id: Option<Expr>,
     page: bool,
     all: bool,
+    scoped: bool,
+    always: bool,
     ctx: Option<Expr>,
     sub: Option<Expr>,
     tenant: Option<Expr>,
@@ -104,6 +106,8 @@ impl Parse for CacheEvictArgs {
         let mut id: Option<Expr> = None;
         let mut page = false;
         let mut all = false;
+        let mut scoped = false;
+        let mut always = false;
         let mut ctx: Option<Expr> = None;
         let mut sub: Option<Expr> = None;
         let mut tenant: Option<Expr> = None;
@@ -144,6 +148,8 @@ impl Parse for CacheEvictArgs {
                         let lit = input.parse::<LitBool>()?;
                         all = lit.value();
                     }
+                    "scoped" => { scoped = input.parse::<LitBool>()?.value(); }
+                    "always" => { always = input.parse::<LitBool>()?.value(); }
                     "ctx" => {
                         ctx = Some(input.parse::<Expr>()?);
                     }
@@ -165,7 +171,7 @@ impl Parse for CacheEvictArgs {
                     _ => {
                         return Err(syn::Error::new(
                             ident.span(),
-                            format!("未知参数 `{key}`，支持 target, id, page, all, ctx, sub/uid, tenant, owner/target_sub, opt, cache"),
+                            format!("未知参数 `{key}`，支持 target, id, page, all, scoped, always, ctx, sub/uid, tenant, owner/target_sub, opt, cache"),
                         ));
                     }
                 }
@@ -177,10 +183,12 @@ impl Parse for CacheEvictArgs {
                     "all" => {
                         all = true;
                     }
+                    "scoped" => { scoped = true; }
+                    "always" => { always = true; }
                     _ => {
                         return Err(syn::Error::new(
                             ident.span(),
-                            format!("未知标志 `{key}`，单独布尔标志仅支持 `page` 或 `all`"),
+                            format!("未知标志 `{key}`，单独布尔标志支持 `page`、`all`、`scoped`、`always`"),
                         ));
                     }
                 }
@@ -198,11 +206,16 @@ impl Parse for CacheEvictArgs {
             )
         })?;
 
+        if scoped && (all || page) {
+            return Err(syn::Error::new(input.span(), "scoped cannot be combined with all or page"));
+        }
         Ok(Self {
             target,
             id,
             page,
             all,
+            scoped,
+            always,
             ctx,
             sub,
             tenant,
@@ -487,6 +500,7 @@ pub fn cache_evict(args: TokenStream, item: TokenStream) -> TokenStream {
     // 场景 A: 修饰 `impl ...` 块中的成员方法
     if let Ok(mut impl_fn) = syn::parse::<ImplItemFn>(item.clone()) {
         let target = &args.target;
+        let always = args.always;
         let ctx = deduce_ctx(
             &impl_fn.sig.inputs,
             args.ctx,
@@ -503,7 +517,20 @@ pub fn cache_evict(args: TokenStream, item: TokenStream) -> TokenStream {
                 .map(|ts| syn::parse2(ts).unwrap())
         });
 
-        let evict_stmt = if args.all {
+        if args.scoped && id_expr_opt.is_none() {
+            return syn::Error::new(proc_macro2::Span::call_site(), "scoped eviction requires an id").to_compile_error().into();
+        }
+        let evict_stmt = if args.scoped {
+            let id_expr = id_expr_opt.as_ref().expect("checked above");
+            quote! {
+                let __id_opt = ::pecs_cache::ToCacheIdOpt::to_cache_id_opt(&(#id_expr));
+                if let Some(__id_str) = __id_opt {
+                    if let Err(__err) = (#cache).evict_exact_with_ctx::<#target>(&__id_str, #ctx).await {
+                        ::tracing::warn!(target: "pecs_cache", error = %__err, "Failed scoped eviction in #[cache_evict]");
+                    }
+                }
+            }
+        } else if args.all {
             if let Some(ref id_expr) = id_expr_opt {
                 quote! {
                     let __id_opt = ::pecs_cache::ToCacheIdOpt::to_cache_id_opt(&(#id_expr));
@@ -543,7 +570,7 @@ pub fn cache_evict(args: TokenStream, item: TokenStream) -> TokenStream {
                 #(#orig_stmts)*
             }.await;
 
-            if __res.is_ok() {
+            if #always || __res.is_ok() {
                 #evict_stmt
             }
 
@@ -557,6 +584,7 @@ pub fn cache_evict(args: TokenStream, item: TokenStream) -> TokenStream {
     // 场景 B: 修饰独立顶级函数 `item_fn`
     if let Ok(mut item_fn) = syn::parse::<ItemFn>(item) {
         let target = &args.target;
+        let always = args.always;
         let ctx = deduce_ctx(
             &item_fn.sig.inputs,
             args.ctx,
@@ -573,7 +601,20 @@ pub fn cache_evict(args: TokenStream, item: TokenStream) -> TokenStream {
                 .map(|ts| syn::parse2(ts).unwrap())
         });
 
-        let evict_stmt = if args.all {
+        if args.scoped && id_expr_opt.is_none() {
+            return syn::Error::new(proc_macro2::Span::call_site(), "scoped eviction requires an id").to_compile_error().into();
+        }
+        let evict_stmt = if args.scoped {
+            let id_expr = id_expr_opt.as_ref().expect("checked above");
+            quote! {
+                let __id_opt = ::pecs_cache::ToCacheIdOpt::to_cache_id_opt(&(#id_expr));
+                if let Some(__id_str) = __id_opt {
+                    if let Err(__err) = (#cache).evict_exact_with_ctx::<#target>(&__id_str, #ctx).await {
+                        ::tracing::warn!(target: "pecs_cache", error = %__err, "Failed scoped eviction in #[cache_evict]");
+                    }
+                }
+            }
+        } else if args.all {
             if let Some(ref id_expr) = id_expr_opt {
                 quote! {
                     let __id_opt = ::pecs_cache::ToCacheIdOpt::to_cache_id_opt(&(#id_expr));
@@ -613,7 +654,7 @@ pub fn cache_evict(args: TokenStream, item: TokenStream) -> TokenStream {
                 #(#orig_stmts)*
             }.await;
 
-            if __res.is_ok() {
+            if #always || __res.is_ok() {
                 #evict_stmt
             }
 
